@@ -1,336 +1,108 @@
-/**
- * vim: set ts=4 :
- * =============================================================================
- * SourceMod Sample Extension
- * Copyright (C) 2004-2008 AlliedModders LLC.  All rights reserved.
- * =============================================================================
- *
- * This program is free software; you can redistribute it and/or modify it under
- * the terms of the GNU General Public License, version 3.0, as published by the
- * Free Software Foundation.
- *
- * This program is distributed in the hope that it will be useful, but WITHOUT
- * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS
- * FOR A PARTICULAR PURPOSE.  See the GNU General Public License for more
- * details.
- *
- * You should have received a copy of the GNU General Public License along with
- * this program.  If not, see <http://www.gnu.org/licenses/>.
- *
- * As a special exception, AlliedModders LLC gives you permission to link the
- * code of this program (as well as its derivative works) to "Half-Life 2," the
- * "Source Engine," the "SourcePawn JIT," and any Game MODs that run on software
- * by the Valve Corporation.  You must obey the GNU General Public License in
- * all respects for all other code used.  Additionally, AlliedModders LLC grants
- * this exception to all derivative works.  AlliedModders LLC defines further
- * exceptions, found in LICENSE.txt (as of this writing, version JULY-31-2007),
- * or <http://www.sourcemod.net/license.php>.
- *
- * Version: $Id$
- */
-
 #include "extension.h"
-#include "server_class.h"
-/**
- * @file extension.cpp
- * @brief Implement extension code here.
- */
+#include "descriptors.h"
+#include "watch.h"
 
-SendTableHandler g_SendTableHandler;
-HandleType_t g_SendTableHandle=0;
+TEntDev g_TEntDev;
+SMEXT_LINK(&g_TEntDev);
 
+CGlobalVars *gpGlobals = nullptr;
+IServerGameClients *g_pServerClients = nullptr;
 
-cell_t GetDataTable(IPluginContext *pContext, const cell_t *params) {
-	Handle_t hndl = static_cast<Handle_t>(params[1]);
-	HandleError err;
-	HandleSecurity sec;
-	sec.pOwner = NULL;
-	sec.pIdentity = myself->GetIdentity();
+static IForward *g_pOnChange = nullptr;
+static IForward *g_pOnEnded = nullptr;
 
-	SendProp *pProp;
+SH_DECL_HOOK1_void(IServerGameDLL, GameFrame, SH_NOATTRIB, 0, bool);
+SH_DECL_HOOK1_void(IServerGameDLL, PreClientUpdate, SH_NOATTRIB, 0, bool);
+SH_DECL_HOOK7(IServerGameClients, ProcessUsercmds, SH_NOATTRIB, 0, float,
+              edict_t *, bf_read *, int, int, int, bool, bool);
 
-	if ((err=g_pHandleSys->ReadHandle(hndl, g_SendTableHandle, &sec, (void **)&pProp)) != HandleError_None)
-	{
-		return pContext->ThrowNativeError("Invalid SendProp handle %x (error %d)", hndl, err);
-	}
-
-	return g_pHandleSys->CreateHandle(g_SendTableHandle,
-		pProp->GetDataTable(),
-		pContext->GetIdentity(),
-		myself->GetIdentity(),
-		NULL);
-}
-
-cell_t IsInsideArray(IPluginContext *pContext, const cell_t *params) {
-	Handle_t hndl = static_cast<Handle_t>(params[1]);
-	HandleError err;
-	HandleSecurity sec;
-	sec.pOwner = NULL;
-	sec.pIdentity = myself->GetIdentity();
-
-	SendProp *pProp;
-
-	if ((err=g_pHandleSys->ReadHandle(hndl, g_SendTableHandle, &sec, (void **)&pProp)) != HandleError_None)
-	{
-		return pContext->ThrowNativeError("Invalid SendProp handle %x (error %d)", hndl, err);
-	}
-
-	return pProp->IsInsideArray();
-}
-
-cell_t GetOffset(IPluginContext *pContext, const cell_t *params) {
-	Handle_t hndl = static_cast<Handle_t>(params[1]);
-	HandleError err;
-	HandleSecurity sec;
-	sec.pOwner = NULL;
-	sec.pIdentity = myself->GetIdentity();
-
-	SendProp *pProp;
-
-	if ((err=g_pHandleSys->ReadHandle(hndl, g_SendTableHandle, &sec, (void **)&pProp)) != HandleError_None)
-	{
-		return pContext->ThrowNativeError("Invalid SendProp handle %x (error %d)", hndl, err);
-	}
-
-	return pProp->GetOffset();
-}
-
-cell_t GetBits(IPluginContext *pContext, const cell_t *params) {
-	Handle_t hndl = static_cast<Handle_t>(params[1]);
-	HandleError err;
-	HandleSecurity sec;
-	sec.pOwner = NULL;
-	sec.pIdentity = myself->GetIdentity();
-
-	SendProp *pProp;
-
-	if ((err=g_pHandleSys->ReadHandle(hndl, g_SendTableHandle, &sec, (void **)&pProp)) != HandleError_None)
-	{
-		return pContext->ThrowNativeError("Invalid SendProp handle %x (error %d)", hndl, err);
-	}
-
-	return pProp->m_nBits;
-}
-
-cell_t GetType(IPluginContext *pContext, const cell_t *params) {
-	Handle_t hndl = static_cast<Handle_t>(params[1]);
-	HandleError err;
-	HandleSecurity sec;
-	sec.pOwner = NULL;
-	sec.pIdentity = myself->GetIdentity();
-
-	SendProp *pProp;
-
-	if ((err=g_pHandleSys->ReadHandle(hndl, g_SendTableHandle, &sec, (void **)&pProp)) != HandleError_None)
-	{
-		return pContext->ThrowNativeError("Invalid SendProp handle %x (error %d)", hndl, err);
-	}
-
-	return pProp->GetType();
-}
-
-cell_t GetTypeString(IPluginContext *pContext, const cell_t *params) {
-	Handle_t hndl = static_cast<Handle_t>(params[1]);
-	HandleError err;
-	HandleSecurity sec;
-	sec.pOwner = NULL;
-	sec.pIdentity = myself->GetIdentity();
-
-	SendProp *pProp;
-
-	if ((err=g_pHandleSys->ReadHandle(hndl, g_SendTableHandle, &sec, (void **)&pProp)) != HandleError_None)
-	{
-		return pContext->ThrowNativeError("Invalid SendProp handle %x (error %d)", hndl, err);
-	}
-
-	const char *sType = GetDTTypeName(pProp->GetType());
-
-	if(sType != NULL) {
-		pContext->StringToLocal(params[2], params[3], sType);
-		return strlen(sType);
-	}
-
-	return 0;
-}
-
-cell_t GetTableName(IPluginContext *pContext, const cell_t *params) {
-	Handle_t hndl = static_cast<Handle_t>(params[1]);
-	HandleError err;
-	HandleSecurity sec;
-	sec.pOwner = NULL;
-	sec.pIdentity = myself->GetIdentity();
-
-	SendTable *pTable;
-
-	if ((err=g_pHandleSys->ReadHandle(hndl, g_SendTableHandle, &sec, (void **)&pTable)) != HandleError_None)
-	{
-		return pContext->ThrowNativeError("Invalid SendTable handle %x (error %d)", hndl, err);
-	}
-
-	pContext->StringToLocal(params[2], params[3], pTable->GetName());
-	return strlen(pTable->GetName());
-}
-
-cell_t GetPropName(IPluginContext *pContext, const cell_t *params) {
-	Handle_t hndl = static_cast<Handle_t>(params[1]);
-	HandleError err;
-	HandleSecurity sec;
-	sec.pOwner = NULL;
-	sec.pIdentity = myself->GetIdentity();
-
-	SendProp *pProp;
-
-	if ((err=g_pHandleSys->ReadHandle(hndl, g_SendTableHandle, &sec, (void **)&pProp)) != HandleError_None)
-	{
-		return pContext->ThrowNativeError("Invalid SendProp handle %x (error %d)", hndl, err);
-	}
-
-	pContext->StringToLocal(params[2], params[3], pProp->GetName());
-	return strlen(pProp->GetName());
-}
-
-cell_t GetProp(IPluginContext *pContext, const cell_t *params) {
-	Handle_t hndl = static_cast<Handle_t>(params[1]);
-	HandleError err;
-	HandleSecurity sec;
-	sec.pOwner = NULL;
-	sec.pIdentity = myself->GetIdentity();
-
-	SendTable *pTable;
-
-	if ((err=g_pHandleSys->ReadHandle(hndl, g_SendTableHandle, &sec, (void **)&pTable)) != HandleError_None)
-	{
-		return pContext->ThrowNativeError("Invalid SendTable handle %x (error %d)", hndl, err);
-	}
-
-	return g_pHandleSys->CreateHandle(g_SendTableHandle,
-		pTable->GetProp(params[2]),
-		pContext->GetIdentity(),
-		myself->GetIdentity(),
-		NULL);
-}
-
-cell_t GetNumProps(IPluginContext *pContext, const cell_t *params) {
-	Handle_t hndl = static_cast<Handle_t>(params[1]);
-	HandleError err;
-	HandleSecurity sec;
-	sec.pOwner = NULL;
-	sec.pIdentity = myself->GetIdentity();
-
-	SendTable *pTable;
-
-	if ((err=g_pHandleSys->ReadHandle(hndl, g_SendTableHandle, &sec, (void **)&pTable)) != HandleError_None)
-	{
-		return pContext->ThrowNativeError("Invalid SendTable handle %x (error %d)", hndl, err);
-	}
-
-	return pTable->GetNumProps();
-}
-
-cell_t GetSendTableByNetclass(IPluginContext *pContext, const cell_t *params) {
-	char *title;
-	pContext->LocalToString(params[1], &title);
-
-	ServerClass *sc = UTIL_FindServerClass(title);
-	if (sc == NULL)
-	{
-		META_CONPRINTF("Could not open find netclass \"%s\"\n", title);
-		return BAD_HANDLE;
-	}
-
-	return g_pHandleSys->CreateHandle(g_SendTableHandle,
-		sc->m_pTable,
-		pContext->GetIdentity(),
-		myself->GetIdentity(),
-		NULL);
-}
-
-ServerClass *UTIL_FindServerClass(const char *classname)
+bool TEntDev::SDK_OnMetamodLoad(ISmmAPI *ismm, char *error, size_t maxlen, bool late)
 {
-	ServerClass *sc = gamedll->GetAllServerClasses();
-	while (sc)
-	{
-		if (strcmp(classname, sc->GetName()) == 0)
-		{
-			return sc;
-		}
-		sc = sc->m_pNext;
-	}
-
-	return NULL;
+	gpGlobals = ismm->GetCGlobals();
+	GET_V_IFACE_ANY(GetServerFactory, g_pServerClients, IServerGameClients, INTERFACEVERSION_SERVERGAMECLIENTS);
+	return true;
 }
 
-const char *GetDTTypeName(int type)
+bool TEntDev::SDK_OnLoad(char *error, size_t maxlength, bool late)
 {
-	switch (type)
-	{
-	case DPT_Int:
-		{
-			return "integer";
-		}
-	case DPT_Float:
-		{
-			return "float";
-		}
-	case DPT_Vector:
-		{
-			return "vector";
-		}
-	case DPT_String:
-		{
-			return "string";
-		}
-	case DPT_Array:
-		{
-			return "array";
-		}
-	case DPT_DataTable:
-		{
-			return "datatable";
-		}
-	default:
-		{
-			return NULL;
-		}
-	}
+	sharesys->AddNatives(myself, g_TEDNativeList);
+	sharesys->RegisterLibrary(myself, "tentdev");
 
-	return NULL;
-}
+	// void TED_OnChange(int watch, int owner, int tick, const char[] phase, int entity, int domain,
+	//                   const char[] path, const char[] name, const char[] oldValue,
+	//                   const char[] newValue, int offset, int count)
+	g_pOnChange = forwards->CreateForward("TED_OnChange", ET_Ignore, 12, nullptr,
+		Param_Cell, Param_Cell, Param_Cell, Param_String, Param_Cell, Param_Cell,
+		Param_String, Param_String, Param_String, Param_String, Param_Cell, Param_Cell);
 
-bool SMNetprops::SDK_OnLoad(char *error, size_t err_max, bool late)
-{
-	sharesys->AddNatives(myself, netprop_natives);
-	g_SendTableHandle = g_pHandleSys->CreateType("NetProp", &g_SendTableHandler, 0, NULL, NULL, myself->GetIdentity(), NULL);
+	// void TED_OnWatchEnded(int watch, int owner, int entityRef, const char[] classname)
+	g_pOnEnded = forwards->CreateForward("TED_OnWatchEnded", ET_Ignore, 4, nullptr,
+		Param_Cell, Param_Cell, Param_Cell, Param_String);
+
+	Watch_Init(g_pOnChange, g_pOnEnded);
+
+	SH_ADD_HOOK(IServerGameDLL, GameFrame, gamedll, SH_MEMBER(this, &TEntDev::Hook_GameFramePre), false);
+	SH_ADD_HOOK(IServerGameDLL, GameFrame, gamedll, SH_MEMBER(this, &TEntDev::Hook_GameFramePost), true);
+	SH_ADD_HOOK(IServerGameDLL, PreClientUpdate, gamedll, SH_MEMBER(this, &TEntDev::Hook_PreClientUpdatePre), false);
+	SH_ADD_HOOK(IServerGameDLL, PreClientUpdate, gamedll, SH_MEMBER(this, &TEntDev::Hook_PreClientUpdatePost), true);
+	SH_ADD_HOOK(IServerGameClients, ProcessUsercmds, g_pServerClients, SH_MEMBER(this, &TEntDev::Hook_ProcessUsercmdsPre), false);
+	SH_ADD_HOOK(IServerGameClients, ProcessUsercmds, g_pServerClients, SH_MEMBER(this, &TEntDev::Hook_ProcessUsercmdsPost), true);
 
 	return true;
 }
 
-void SMNetprops::SDK_OnUnload()
+void TEntDev::SDK_OnUnload()
 {
-	g_pHandleSys->RemoveType(g_SendTableHandle, myself->GetIdentity());
+	SH_REMOVE_HOOK(IServerGameDLL, GameFrame, gamedll, SH_MEMBER(this, &TEntDev::Hook_GameFramePre), false);
+	SH_REMOVE_HOOK(IServerGameDLL, GameFrame, gamedll, SH_MEMBER(this, &TEntDev::Hook_GameFramePost), true);
+	SH_REMOVE_HOOK(IServerGameDLL, PreClientUpdate, gamedll, SH_MEMBER(this, &TEntDev::Hook_PreClientUpdatePre), false);
+	SH_REMOVE_HOOK(IServerGameDLL, PreClientUpdate, gamedll, SH_MEMBER(this, &TEntDev::Hook_PreClientUpdatePost), true);
+	SH_REMOVE_HOOK(IServerGameClients, ProcessUsercmds, g_pServerClients, SH_MEMBER(this, &TEntDev::Hook_ProcessUsercmdsPre), false);
+	SH_REMOVE_HOOK(IServerGameClients, ProcessUsercmds, g_pServerClients, SH_MEMBER(this, &TEntDev::Hook_ProcessUsercmdsPost), true);
+
+	Watch_Shutdown();
+	ClearDescriptorCaches();
+	forwards->ReleaseForward(g_pOnChange);
+	forwards->ReleaseForward(g_pOnEnded);
 }
 
-void SendTableHandler::OnHandleDestroy(HandleType_t type, void *object)
+void TEntDev::Hook_GameFramePre(bool simulating)
 {
+	if (simulating)
+		Watch_Sample(Phase_GameFramePre);
+	RETURN_META(MRES_IGNORED);
 }
 
-const sp_nativeinfo_t netprop_natives[] =
+void TEntDev::Hook_GameFramePost(bool simulating)
 {
-	{"GetSendTableByNetclass",	GetSendTableByNetclass},
-	{"GetNumProps",	GetNumProps},
-	{"GetTableName",	GetTableName},
-	{"GetPropName",	GetPropName},
-	{"GetProp",	GetProp},
-	{"GetDataTable", GetDataTable},
-	{"GetTypeString", GetTypeString},
-	{"GetType", GetType},
-	{"GetOffset", GetOffset},
-	{"GetBits", GetBits},
-	{"IsInsideArray", IsInsideArray},
+	if (simulating)
+		Watch_Sample(Phase_GameFramePost);
+	RETURN_META(MRES_IGNORED);
+}
 
-	{NULL,			NULL}
-};
+void TEntDev::Hook_PreClientUpdatePre(bool simulating)
+{
+	if (simulating)
+		Watch_Sample(Phase_ClientUpdate);
+	RETURN_META(MRES_IGNORED);
+}
 
-SMNetprops g_SMNetprops;		/**< Global singleton for extension's main interface */
+void TEntDev::Hook_PreClientUpdatePost(bool simulating)
+{
+	// Last thing that happens in a tick on our side: deliver everything detected so far.
+	if (simulating)
+		Watch_EndTick();
+	RETURN_META(MRES_IGNORED);
+}
 
-SMEXT_LINK(&g_SMNetprops);
+float TEntDev::Hook_ProcessUsercmdsPre(edict_t *, bf_read *, int, int, int, bool, bool)
+{
+	Watch_Sample(Phase_UsercmdsPre);
+	RETURN_META_VALUE(MRES_IGNORED, 0.0f);
+}
+
+float TEntDev::Hook_ProcessUsercmdsPost(edict_t *, bf_read *, int, int, int, bool, bool)
+{
+	Watch_Sample(Phase_UsercmdsPost);
+	RETURN_META_VALUE(MRES_IGNORED, 0.0f);
+}
