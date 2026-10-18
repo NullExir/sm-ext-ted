@@ -21,6 +21,10 @@ const ClassDesc *GetDataMapDesc(datamap_t *map);
 const ClassDesc *GetNetDescForEntity(CBaseEntity *entity);
 const ClassDesc *GetDataDescForEntity(CBaseEntity *entity);
 
+// Conn domain: one pseudo property per output of the entity's datamap chain (base classes first).
+// The value is a connection list summary, see io.h.
+const ClassDesc *GetConnDescForEntity(CBaseEntity *entity);
+
 void ClearDescriptorCaches();
 
 #endif

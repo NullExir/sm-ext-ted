@@ -137,6 +137,11 @@ static bool IsMutedBy(const std::string &pattern, const PropDesc &d)
 		if (d.domain != TEDDomain_Data) return false;
 		p += 5;
 	}
+	else if (!strncasecmp(p, "conn:", 5))
+	{
+		if (d.domain != TEDDomain_Conn) return false;
+		p += 5;
+	}
 	return GlobMatch(p, d.name.c_str()) || GlobMatch(p, d.path.c_str());
 }
 
@@ -252,7 +257,18 @@ int Watch_Create(CBaseEntity *entity, int domains, int owner)
 		}
 	}
 
-	if (!w.domains)
+	if (domains & TEDDomain_Conn)
+	{
+		if (const ClassDesc *cd = GetConnDescForEntity(entity))
+		{
+			AddProps(w, cd, entity);
+			w.domains |= TEDDomain_Conn;
+		}
+	}
+
+	// Asking for no domains at all is valid: a watch without properties still tracks the entity
+	// (alive/gone) and lets a plugin hang its own per-entity hooks (inputs, outputs) off it.
+	if (!w.domains && domains != 0)
 		return 0;
 
 	w.id = ++g_NextId;

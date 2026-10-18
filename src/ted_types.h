@@ -12,6 +12,7 @@ enum TEDDomain
 {
 	TEDDomain_Net  = 1,   // SendProp   (Prop_Send)
 	TEDDomain_Data = 2,   // datamap    (Prop_Data)
+	TEDDomain_Conn = 4,   // output connection lists: one pseudo property per entity output
 };
 
 // Keep in sync with tentdev.inc
@@ -28,6 +29,7 @@ enum TEDType
 	TEDType_EHandle,
 	TEDType_Pointer,
 	TEDType_Raw,
+	TEDType_Connections,   // count + hash of an output's connection list (see io.h)
 };
 
 enum ReadMode
@@ -35,6 +37,7 @@ enum ReadMode
 	ReadMode_Memcpy = 0,   // copy `size` raw bytes from entity memory
 	ReadMode_ProxyString,  // net DPT_String: call the SendProp proxy, store the string
 	ReadMode_StringT,      // datamap string_t / model / sound name: deref, store the string
+	ReadMode_Connections,  // output: walk the CEventAction list, store a ConnState summary
 };
 
 static const int kStringShadowSize = 256;
@@ -49,7 +52,7 @@ struct PropDesc
 	std::string name;        // leaf name, array elements as "name[3]"
 	std::string path;        // dotted path through nested tables/embedded maps, includes leaf
 	std::string declaredIn;  // net: SendTable name, data: datamap class name
-	std::string keyName;     // data only: mapper keyvalue name (FTYPEDESC_KEY), else empty
+	std::string keyName;     // data: mapper keyvalue name (FTYPEDESC_KEY), else empty. conn: C++ member name
 
 	int         offset = 0;  // from entity base
 	int         size = 0;    // bytes held in a shadow copy

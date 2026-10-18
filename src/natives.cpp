@@ -102,11 +102,13 @@ static cell_t TED_Describe(IPluginContext *ctx, const cell_t *params)
 	uint8_t buf[kStringShadowSize];
 	char text[512];
 
-	for (int domain : {(int)TEDDomain_Net, (int)TEDDomain_Data})
+	for (int domain : {(int)TEDDomain_Net, (int)TEDDomain_Data, (int)TEDDomain_Conn})
 	{
 		if (!(params[2] & domain))
 			continue;
-		const ClassDesc *cd = domain == TEDDomain_Net ? GetNetDescForEntity(ent) : GetDataDescForEntity(ent);
+		const ClassDesc *cd = domain == TEDDomain_Net  ? GetNetDescForEntity(ent)
+		                    : domain == TEDDomain_Data ? GetDataDescForEntity(ent)
+		                                               : GetConnDescForEntity(ent);
 		if (!cd)
 			continue;
 		for (const PropDesc &d : cd->props)

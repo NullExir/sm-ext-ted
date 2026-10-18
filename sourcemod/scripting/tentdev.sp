@@ -4,7 +4,13 @@
 // properties, noise-based mute suggestions, and an optional EMS HUD status summary (L4D2).
 //
 // Netprops (Prop_Send), datamap fields (Prop_Data) and network classes are never mixed:
-// every line carries a [NET] / [DATA] tag and the domains can be toggled independently.
+// every line carries a tag and the channels can be toggled independently:
+//   [NET]   netprop changes            (extension, tick sampled)
+//   [DATA]  datamap field changes      (extension, tick sampled)
+//   [CONN]  output connection changes  (extension, tick sampled: AddOutput / DeleteOutput / OnlyOnce)
+//   [OUT]   outputs firing             (SDKTools output hook)
+//   [IN]    inputs received            (DHooks on CBaseEntity::AcceptInput)
+// Dumps: netprops + datamaps (show), keyvalues (keys), inputs, outputs and their connections.
 #pragma semicolon 1
 #pragma newdecls required
 
@@ -29,6 +35,27 @@
 #define SINK_CONSOLE     0
 #define SINK_CHAT        1
 #define SINK_FILE        2
+
+// Channels: what a client wants to see. The first three are tEntDev watch domains (TEDDomain_*),
+// the last two are events captured by this plugin.
+#define CH_NET           TEDDomain_Net
+#define CH_DATA          TEDDomain_Data
+#define CH_CONN          TEDDomain_Conn
+#define CH_OUT           8
+#define CH_IN            16
+#define CH_EXT           TEDDomain_All          // sampled by the extension
+#define CH_ALL           31
+#define CHANNEL_COUNT    5
+
+#define MAX_ENTITIES     4096
+#define LINE_LEN         512
+
+// variant_t (the value of an input) as passed by value to AcceptInput: 12 byte union, 4 byte
+// entity handle, 4 byte field type.
+#define VARIANT_SIZE           20
+#define VARIANT_ENTITY_OFFSET  12
+#define VARIANT_TYPE_OFFSET    16
+#define PARAM_VARIANT          4        // AcceptInput(name, activator, caller, variant, outputID)
 
 enum struct Target
 {
@@ -56,7 +83,9 @@ enum struct Pending
 ArrayList g_Targets[MAXPLAYERS + 1];
 ArrayList g_Mutes[MAXPLAYERS + 1];
 ArrayList g_Suggest[MAXPLAYERS + 1];
-int       g_Domains[MAXPLAYERS + 1];
+int       g_Channels[MAXPLAYERS + 1];
+ArrayList g_IoRefs[MAXPLAYERS + 1];     // entrefs a client watches with the OUT or IN channel on
+int       g_DumpRef[MAXPLAYERS + 1];    // entity of the open dump menu
 int       g_Sink[MAXPLAYERS + 1];
 bool      g_Paused[MAXPLAYERS + 1];
 bool      g_PickByClassname[MAXPLAYERS + 1];
@@ -84,16 +113,93 @@ char g_HudLines[3][HUD_TEXT_MAX];
 int  g_ScratchKind;
 char g_ScratchKey[64];
 int  g_ScratchCount;
+int  g_ScratchEntity;
 
-char g_TypeNames[][] = { "int", "float", "vector", "vector2d", "quat", "string", "bool", "color", "ehandle", "ptr", "raw" };
+char g_TypeNames[][] = { "int", "float", "vector", "vector2d", "quat", "string", "bool", "color", "ehandle", "ptr", "raw", "connections" };
 char g_SinkNames[][] = { "console", "chat", "file" };
+char g_ChannelNames[][] = { "NET", "DATA", "CONN", "OUT", "IN" };
+char g_ChannelHelp[][] = { "netprop changes", "datamap field changes", "output connection changes", "outputs firing", "inputs received" };
+
+// g_io: output / input capture. Hooks are attached once per watched entity and stay until it dies
+// (SDKTools and DHooks remove them with the entity); who gets to see an event is decided per client
+// from g_IoRefs and g_Channels, see RouteIo().
+enum struct IoTrace
+{
+	DynamicHook inputHook;
+	int         ref[MAX_ENTITIES];    // entref of the entities that already carry the hooks
+
+	void Reset()
+	{
+		for (int i = 0; i < MAX_ENTITIES; i++)
+			this.ref[i] = 0;
+	}
+
+	void Forget(int entity)
+	{
+		if (entity > 0 && entity < MAX_ENTITIES)
+			this.ref[entity] = 0;
+	}
+
+	bool InputsAvailable()
+	{
+		return this.inputHook != null;
+	}
+
+	// AcceptInput is a virtual: its vtable offset comes from the SDKTools gamedata.
+	void Setup()
+	{
+		this.Reset();
+		this.inputHook = null;
+
+		GameData data = new GameData("sdktools.games");
+		int offset = -1;
+		if (data != null)
+		{
+			offset = data.GetOffset("AcceptInput");
+			delete data;
+		}
+
+		if (offset < 0)
+		{
+			LogMessage("Input monitoring disabled: no AcceptInput offset in sdktools.games gamedata");
+			return;
+		}
+
+		this.inputHook = new DynamicHook(offset, HookType_Entity, ReturnType_Bool, ThisPointer_CBaseEntity);
+		this.inputHook.AddParam(HookParamType_CharPtr);
+		this.inputHook.AddParam(HookParamType_CBaseEntity);
+		this.inputHook.AddParam(HookParamType_CBaseEntity);
+		this.inputHook.AddParam(HookParamType_Object, VARIANT_SIZE, DHookPass_ByVal | DHookPass_ODTOR | DHookPass_OCTOR | DHookPass_OASSIGNOP);
+		this.inputHook.AddParam(HookParamType_Int);
+	}
+
+	void Attach(int entity)
+	{
+		if (entity <= 0 || entity >= MAX_ENTITIES)
+			return;
+
+		int entref = EntIndexToEntRef(entity);
+		if (this.ref[entity] == entref)
+			return;
+
+		this.ref[entity] = entref;
+
+		if (this.inputHook != null)
+			this.inputHook.HookEntity(Hook_Pre, entity, Hook_AcceptInput);
+
+		TED_DescribeOutputs(entity, CB_HookOutput, entity);
+	}
+}
+
+IoTrace g_io;
 
 public Plugin myinfo =
 {
 	name        = "tEntDev",
-	author      = "Thrawn",
+	author      = "Thrawn, NullExir",
 	description = "Entity netprop / datamap / netclass watcher UI",
 	version     = PLUGIN_VERSION,
+	url         = "github.com/NullExir/sm-ext-ted"
 };
 
 // =============================================================================================
@@ -115,9 +221,10 @@ public void OnPluginStart()
 	RegAdminCmd("sm_ted", Cmd_Ted, ADMFLAG_ROOT, "tEntDev hub. See sm_ted help");
 
 	g_Pending = new StringMap();
+	g_io.Setup();
 	for (int i = 0; i <= MAXPLAYERS; i++)
 	{
-		g_Domains[i] = TEDDomain_Both;
+		g_Channels[i] = DefaultChannels();
 		g_Sink[i] = SINK_CONSOLE;
 	}
 
@@ -152,9 +259,12 @@ public void OnMapStart()
 	}
 
 	// Old entities are gone: drop single-entity targets, re-resolve class targets shortly.
+	g_io.Reset();
 	for (int c = 0; c <= MaxClients; c++)
 	{
 		TED_UnwatchOwner(c);
+		if (g_IoRefs[c] != null)
+			g_IoRefs[c].Clear();
 		if (g_Targets[c] == null)
 			continue;
 		for (int i = g_Targets[c].Length - 1; i >= 0; i--)
@@ -196,10 +306,22 @@ public void OnClientDisconnect(int client)
 	delete g_Targets[client];
 	delete g_Mutes[client];
 	delete g_Suggest[client];
-	g_Domains[client] = TEDDomain_Both;
+	delete g_IoRefs[client];
+	g_Channels[client] = DefaultChannels();
 	g_Sink[client] = SINK_CONSOLE;
 	g_Paused[client] = false;
 	RecountRules();
+}
+
+// The input channel is only offered when the AcceptInput hook could be built.
+int DefaultChannels()
+{
+	return g_io.InputsAvailable() ? CH_ALL : (CH_ALL & ~CH_IN);
+}
+
+public void OnEntityDestroyed(int entity)
+{
+	g_io.Forget(entity);
 }
 
 // =============================================================================================
@@ -240,11 +362,115 @@ void RecountRules()
 	}
 }
 
-char[] DomainTag(int domain)
+ArrayList IoRefs(int client)
+{
+	if (g_IoRefs[client] == null)
+		g_IoRefs[client] = new ArrayList();
+	return g_IoRefs[client];
+}
+
+// Tag of a channel (CH_*), which for the first three is also the domain of a TED_OnChange.
+char[] DomainTag(int channel)
 {
 	char tag[8];
-	strcopy(tag, sizeof(tag), domain == TEDDomain_Net ? "NET" : "DATA");
+	switch (channel)
+	{
+		case CH_NET:
+			strcopy(tag, sizeof(tag), "NET");
+		case CH_DATA:
+			strcopy(tag, sizeof(tag), "DATA");
+		case CH_CONN:
+			strcopy(tag, sizeof(tag), "CONN");
+		case CH_OUT:
+			strcopy(tag, sizeof(tag), "OUT");
+		default:
+			strcopy(tag, sizeof(tag), "IN");
+	}
 	return tag;
+}
+
+// Mute pattern prefix of a domain: net: / data: / conn:
+char[] DomainPrefix(int domain)
+{
+	char prefix[8];
+	switch (domain)
+	{
+		case TEDDomain_Net:
+			strcopy(prefix, sizeof(prefix), "net");
+		case TEDDomain_Data:
+			strcopy(prefix, sizeof(prefix), "data");
+		default:
+			strcopy(prefix, sizeof(prefix), "conn");
+	}
+	return prefix;
+}
+
+void ChannelSummary(int mask, char[] buffer, int maxlen)
+{
+	buffer[0] = '\0';
+	for (int i = 0; i < CHANNEL_COUNT; i++)
+	{
+		if (!(mask & (1 << i)))
+			continue;
+
+		if (buffer[0] != '\0')
+			StrCat(buffer, maxlen, " ");
+		StrCat(buffer, maxlen, g_ChannelNames[i]);
+	}
+}
+
+// "net conn out", "both" / "props" (net + data), "io" (conn + out + in), "all". 0 = unknown word.
+int ParseChannels(int args, int first)
+{
+	int mask = 0;
+	char word[16];
+	for (int i = first; i <= args; i++)
+	{
+		GetCmdArg(i, word, sizeof(word));
+		if (StrEqual(word, "net"))
+			mask |= CH_NET;
+		else if (StrEqual(word, "data"))
+			mask |= CH_DATA;
+		else if (StrEqual(word, "conn"))
+			mask |= CH_CONN;
+		else if (StrEqual(word, "out"))
+			mask |= CH_OUT;
+		else if (StrEqual(word, "in"))
+			mask |= CH_IN;
+		else if (StrEqual(word, "both") || StrEqual(word, "props"))
+			mask |= CH_NET | CH_DATA;
+		else if (StrEqual(word, "io"))
+			mask |= CH_CONN | CH_OUT | CH_IN;
+		else if (StrEqual(word, "all"))
+			mask |= CH_ALL;
+		else
+			return 0;
+	}
+	return mask;
+}
+
+void DescribeEntity(int entity, char[] buffer, int maxlen)
+{
+	if (entity < 0 || !IsValidEntity(entity))
+	{
+		Format(buffer, maxlen, "none (%d)", entity);
+		return;
+	}
+
+	if (entity >= 1 && entity <= MaxClients && IsClientInGame(entity))
+	{
+		Format(buffer, maxlen, "#%d player %N", entity, entity);
+		return;
+	}
+
+	char classname[64], targetname[64];
+	GetEntityClassname(entity, classname, sizeof(classname));
+	GetEntPropString(entity, Prop_Data, "m_iName", targetname, sizeof(targetname));
+
+	if (targetname[0] == '\0')
+		Format(buffer, maxlen, "#%d %s", entity, classname);
+	else
+		Format(buffer, maxlen, "#%d %s (%s)", entity, classname, targetname);
 }
 
 // Writes one line to wherever the owner wants their output (console, chat or file).
@@ -375,7 +601,9 @@ int AddWatch(int client, int entity)
 	if (IsWatched(client, entity))
 		return 0;
 
-	int id = TED_Watch(entity, g_Domains[client], client);
+	// A channel set without extension domains still creates a (property-less) watch: it owns the
+	// entity for the OUT / IN hooks and reports when the entity is gone.
+	int id = TED_Watch(entity, g_Channels[client] & CH_EXT, client);
 	if (id == 0)
 		return 0;
 
@@ -390,6 +618,12 @@ int AddWatch(int client, int entity)
 	}
 	if (g_Paused[client])
 		TED_SetPaused(id, true);
+
+	if (g_Channels[client] & (CH_OUT | CH_IN))
+	{
+		g_io.Attach(entity);
+		IoRefs(client).Push(EntIndexToEntRef(entity));
+	}
 	return id;
 }
 
@@ -414,6 +648,8 @@ void AttachTarget(int client, const Target tg)
 void SyncClient(int client)
 {
 	TED_UnwatchOwner(client);
+	if (g_IoRefs[client] != null)
+		g_IoRefs[client].Clear();
 	if (g_Targets[client] == null)
 		return;
 
@@ -480,6 +716,8 @@ void ClearTargets(int client)
 {
 	Targets(client).Clear();
 	TED_UnwatchOwner(client);
+	if (g_IoRefs[client] != null)
+		g_IoRefs[client].Clear();
 	RecountRules();
 }
 
@@ -512,6 +750,13 @@ public void Frame_AttachNew(any ref)
 
 public void TED_OnWatchEnded(int watch, int owner, int entityRef, const char[] classname)
 {
+	if (g_IoRefs[owner] != null)
+	{
+		int slot = g_IoRefs[owner].FindValue(entityRef);
+		if (slot != -1)
+			g_IoRefs[owner].Erase(slot);
+	}
+
 	// Class targets just lose the dead entity; single-entity targets stay listed as gone.
 	bool explicitTarget = false;
 	if (g_Targets[owner] != null)
@@ -609,7 +854,7 @@ int LoadMuteFile(int client, const char[] name)
 public void CB_Noise(int domain, const char[] path, int changes, int ticksChanged, int ticksObserved, any client)
 {
 	char pattern[MAX_PATTERN];
-	Format(pattern, sizeof(pattern), "%s:%s", domain == TEDDomain_Net ? "net" : "data", path);
+	Format(pattern, sizeof(pattern), "%s:%s", DomainPrefix(domain), path);
 
 	if (HasMute(client, pattern) || g_Suggest[client].FindString(pattern) != -1)
 		return;
@@ -695,49 +940,71 @@ public Action Timer_Learn(Handle timer, any userid)
 
 public void TED_OnChange(int watch, int owner, int tick, const char[] phase, int entity, int domain, const char[] path, const char[] name, const char[] oldValue, const char[] newValue, int offset, int count)
 {
-	float window = g_cvCoalesce.FloatValue;
-	if (window > 0.0)
-	{
-		char key[160];
-		Format(key, sizeof(key), "%d:%d:%d:%s", owner, watch, domain, path);
-
-		Pending p;
-		float now = GetEngineTime();
-		bool had = g_Pending.GetArray(key, p, sizeof(p));
-		if (had && now - p.start < window)
-		{
-			// Already printed the first change of this window: just remember the latest.
-			p.suppressed++;
-			p.tick = tick;
-			strcopy(p.last, sizeof(p.last), newValue);
-			strcopy(p.phase, sizeof(p.phase), phase);
-			g_Pending.SetArray(key, p, sizeof(p));
-			return;
-		}
-
-		// The previous window ended before the flush timer got to it: don't lose its summary.
-		if (had && p.suppressed > 0)
-			EmitSummary(p);
-
-		p.start = now;
-		p.owner = owner;
-		p.watch = watch;
-		p.entity = entity;
-		p.domain = domain;
-		p.suppressed = 0;
-		p.tick = tick;
-		strcopy(p.path, sizeof(p.path), path);
-		strcopy(p.last, sizeof(p.last), newValue);
-		strcopy(p.phase, sizeof(p.phase), phase);
-		g_Pending.SetArray(key, p, sizeof(p));
-	}
+	if (!Coalesce(owner, watch, entity, domain, path, newValue, phase, tick))
+		return;
 
 	EmitF(owner, "[tick %d] [%s] #%d ent %d %s: %s -> %s  (%s)", tick, DomainTag(domain), watch, entity, path, oldValue, newValue, phase);
+
+	// The line only says that the list changed: show what it is now.
+	if (domain == TEDDomain_Conn && IsValidEntity(entity))
+		TED_DescribeConnections(entity, path, CB_ConnLine, owner);
+}
+
+// True when the event is to be printed now. False when it was folded into the summary of an
+// earlier event of the same property inside the coalescing window. `watch` only has to be unique
+// per source: property events pass their watch id, I/O events the entity index.
+bool Coalesce(int owner, int watch, int entity, int domain, const char[] path, const char[] last, const char[] phase, int tick)
+{
+	float window = g_cvCoalesce.FloatValue;
+	if (window <= 0.0)
+		return true;
+
+	char key[160];
+	Format(key, sizeof(key), "%d:%d:%d:%s", owner, watch, domain, path);
+
+	Pending p;
+	float now = GetEngineTime();
+	bool had = g_Pending.GetArray(key, p, sizeof(p));
+	if (had && now - p.start < window)
+	{
+		// Already printed the first change of this window: just remember the latest.
+		p.suppressed++;
+		p.tick = tick;
+		strcopy(p.last, sizeof(p.last), last);
+		strcopy(p.phase, sizeof(p.phase), phase);
+		g_Pending.SetArray(key, p, sizeof(p));
+		return false;
+	}
+
+	// The previous window ended before the flush timer got to it: don't lose its summary.
+	if (had && p.suppressed > 0)
+		EmitSummary(p);
+
+	p.start = now;
+	p.owner = owner;
+	p.watch = watch;
+	p.entity = entity;
+	p.domain = domain;
+	p.suppressed = 0;
+	p.tick = tick;
+	strcopy(p.path, sizeof(p.path), path);
+	strcopy(p.last, sizeof(p.last), last);
+	strcopy(p.phase, sizeof(p.phase), phase);
+	g_Pending.SetArray(key, p, sizeof(p));
+	return true;
 }
 
 void EmitSummary(const Pending p)
 {
-	EmitF(p.owner, "[tick %d] [%s] #%d ent %d %s: +%d more changes (last %s)  (%s)", p.tick, DomainTag(p.domain), p.watch, p.entity, p.path, p.suppressed, p.last, p.phase);
+	if (p.domain & CH_EXT)
+		EmitF(p.owner, "[tick %d] [%s] #%d ent %d %s: +%d more changes (last %s)  (%s)", p.tick, DomainTag(p.domain), p.watch, p.entity, p.path, p.suppressed, p.last, p.phase);
+	else
+		EmitF(p.owner, "[tick %d] [%s] ent %d %s: +%d more (last %s)  (%s)", p.tick, DomainTag(p.domain), p.entity, p.path, p.suppressed, p.last, p.phase);
+}
+
+public void CB_ConnLine(int index, const char[] target, const char[] input, const char[] parameter, float delay, int timesToFire, int id, any client)
+{
+	EmitF(client, "    [%d] %s,%s,%s,%.2f,%d  (id %d)", index, target, input, parameter, delay, timesToFire, id);
 }
 
 public Action Timer_Coalesce(Handle timer)
@@ -935,6 +1202,225 @@ public Action Timer_Hud(Handle timer) { return Plugin_Stop; }
 #endif
 
 // =============================================================================================
+// Input / output capture (channels OUT and IN)
+// =============================================================================================
+
+// A client sees I/O events of an entity it watches while the channel is on and it is not paused.
+bool IoOwner(int client, int channel, int entref)
+{
+	return g_IoRefs[client] != null && !g_Paused[client] && (g_Channels[client] & channel) != 0 && g_IoRefs[client].FindValue(entref) != -1;
+}
+
+bool AnyIoOwner(int channel, int entref)
+{
+	for (int c = 0; c <= MaxClients; c++)
+	{
+		if (IoOwner(c, channel, entref))
+			return true;
+	}
+	return false;
+}
+
+// Case-insensitive glob, * and ?. Same rules as the extension's property mutes.
+bool GlobMatch(const char[] pattern, const char[] text)
+{
+	int p = 0;
+	int t = 0;
+	int star = -1;
+	int resume = 0;
+
+	while (text[t] != '\0')
+	{
+		if (pattern[p] == '*')
+		{
+			star = p++;
+			resume = t;
+		}
+		else if (pattern[p] == '?' || CharToLower(pattern[p]) == CharToLower(text[t]))
+		{
+			p++;
+			t++;
+		}
+		else if (star != -1)
+		{
+			p = star + 1;
+			t = ++resume;
+		}
+		else
+		{
+			return false;
+		}
+	}
+
+	while (pattern[p] == '*')
+		p++;
+
+	return pattern[p] == '\0';
+}
+
+// Length of the channel prefix to skip, or -1 when the pattern is for another channel.
+// No prefix = every channel.
+int MutePrefixLength(const char[] pattern, int channel)
+{
+	if (strncmp(pattern, "net:", 4, false) == 0)
+		return channel == CH_NET ? 4 : -1;
+	if (strncmp(pattern, "data:", 5, false) == 0)
+		return channel == CH_DATA ? 5 : -1;
+	if (strncmp(pattern, "conn:", 5, false) == 0)
+		return channel == CH_CONN ? 5 : -1;
+	if (strncmp(pattern, "out:", 4, false) == 0)
+		return channel == CH_OUT ? 4 : -1;
+	if (strncmp(pattern, "in:", 3, false) == 0)
+		return channel == CH_IN ? 3 : -1;
+	return 0;
+}
+
+bool IsIoMuted(int client, int channel, const char[] name)
+{
+	if (g_Mutes[client] == null)
+		return false;
+
+	char pattern[MAX_PATTERN];
+	for (int i = 0; i < g_Mutes[client].Length; i++)
+	{
+		g_Mutes[client].GetString(i, pattern, sizeof(pattern));
+		int skip = MutePrefixLength(pattern, channel);
+		if (skip >= 0 && GlobMatch(pattern[skip], name))
+			return true;
+	}
+	return false;
+}
+
+// Prints one event to every client that wants it. `detail` is what a coalesced summary shows as
+// "last", `line` the full text.
+void RouteIo(int channel, int entity, int entref, const char[] name, const char[] detail, const char[] line, int tick)
+{
+	for (int c = 0; c <= MaxClients; c++)
+	{
+		if (!IoOwner(c, channel, entref) || IsIoMuted(c, channel, name))
+			continue;
+
+		if (Coalesce(c, entity, entity, channel, name, detail, channel == CH_IN ? "Input" : "Output", tick))
+			Emit(c, line);
+	}
+}
+
+void CB_HookOutput(const char[] name, const char[] member, const char[] declaredIn, const char[] valueType, int connections, const char[] value, any entity)
+{
+	HookSingleEntityOutput(entity, name, OnOutputFired);
+}
+
+void OnOutputFired(const char[] output, int caller, int activator, float delay)
+{
+	if (caller <= 0)
+		return;
+
+	int entref = EntIndexToEntRef(caller);
+	if (!AnyIoOwner(CH_OUT, entref))
+		return;
+
+	char who[128], by[128], detail[64], line[LINE_LEN];
+	int tick = GetGameTickCount();
+	DescribeEntity(caller, who, sizeof(who));
+	DescribeEntity(activator, by, sizeof(by));
+	Format(detail, sizeof(detail), "activator %s", by);
+	Format(line, sizeof(line), "[tick %d] [OUT] %s fired %s  activator=%s delay=%.2f", tick, who, output, by, delay);
+	RouteIo(CH_OUT, caller, entref, output, detail, line, tick);
+}
+
+// Reads the variant_t parameter of AcceptInput as text. Field type numbers are engine specific,
+// the extension translates them.
+void ReadVariant(DHookParam params, char[] buffer, int maxlen)
+{
+	buffer[0] = '\0';
+	int fieldType = params.GetObjectVar(PARAM_VARIANT, VARIANT_TYPE_OFFSET, ObjectValueType_Int);
+
+	switch (TED_GetFieldTypeKind(fieldType))
+	{
+		case TEDValue_None:
+		{
+		}
+		case TEDValue_Int:
+		{
+			Format(buffer, maxlen, "%d", params.GetObjectVar(PARAM_VARIANT, 0, ObjectValueType_Int));
+		}
+		case TEDValue_Bool:
+		{
+			Format(buffer, maxlen, "%d", params.GetObjectVar(PARAM_VARIANT, 0, ObjectValueType_Bool) ? 1 : 0);
+		}
+		case TEDValue_Float:
+		{
+			float value = params.GetObjectVar(PARAM_VARIANT, 0, ObjectValueType_Float);
+			Format(buffer, maxlen, "%.3f", value);
+		}
+		case TEDValue_String:
+		{
+			// A string_t is a pointer: never dereference a null one.
+			if (params.GetObjectVar(PARAM_VARIANT, 0, ObjectValueType_Int) != 0)
+				params.GetObjectVarString(PARAM_VARIANT, 0, ObjectValueType_CharPtr, buffer, maxlen);
+		}
+		case TEDValue_Vector:
+		{
+			float vec[3];
+			params.GetObjectVarVector(PARAM_VARIANT, 0, ObjectValueType_Vector, vec);
+			Format(buffer, maxlen, "%.2f %.2f %.2f", vec[0], vec[1], vec[2]);
+		}
+		case TEDValue_Color:
+		{
+			int rgba = params.GetObjectVar(PARAM_VARIANT, 0, ObjectValueType_Int);
+			Format(buffer, maxlen, "%d %d %d %d", rgba & 0xFF, (rgba >> 8) & 0xFF, (rgba >> 16) & 0xFF, (rgba >> 24) & 0xFF);
+		}
+		case TEDValue_Entity:
+		{
+			int target = params.GetObjectVar(PARAM_VARIANT, VARIANT_ENTITY_OFFSET, ObjectValueType_Ehandle);
+			if (target > 0 && IsValidEntity(target))
+				Format(buffer, maxlen, "#%d", target);
+			else
+				strcopy(buffer, maxlen, "none");
+		}
+		default:
+		{
+			strcopy(buffer, maxlen, "(unsupported type)");
+		}
+	}
+}
+
+// bool CBaseEntity::AcceptInput(const char *input, CBaseEntity *activator, CBaseEntity *caller,
+//                               variant_t value, int outputID)
+// Pre hook that only reads: the input always goes through.
+MRESReturn Hook_AcceptInput(int entity, DHookReturn hReturn, DHookParam hParams)
+{
+	int entref = EntIndexToEntRef(entity);
+	if (!AnyIoOwner(CH_IN, entref))
+		return MRES_Ignored;
+
+	char input[64], value[128], who[128], by[128], from[128], detail[64], line[LINE_LEN];
+	hParams.GetString(1, input, sizeof(input));
+	int activator = hParams.IsNull(2) ? -1 : hParams.Get(2);
+	int caller = hParams.IsNull(3) ? -1 : hParams.Get(3);
+	int outputId = hParams.Get(5);
+	ReadVariant(hParams, value, sizeof(value));
+
+	int tick = GetGameTickCount();
+	DescribeEntity(entity, who, sizeof(who));
+	DescribeEntity(activator, by, sizeof(by));
+	DescribeEntity(caller, from, sizeof(from));
+	Format(detail, sizeof(detail), "param \"%s\"", value);
+	Format(line, sizeof(line), "[tick %d] [IN] %s <- %s  param=\"%s\" activator=%s caller=%s", tick, who, input, value, by, from);
+
+	// An input fired by an output carries the id of the connection that triggered it.
+	if (outputId > 0)
+	{
+		char via[48];
+		Format(via, sizeof(via), "  (connection id %d)", outputId);
+		StrCat(line, sizeof(line), via);
+	}
+
+	RouteIo(CH_IN, entity, entref, input, detail, line, tick);
+	return MRES_Ignored;
+}
+
+// =============================================================================================
 // Dumps
 // =============================================================================================
 
@@ -948,6 +1434,82 @@ public void CB_Desc(int domain, const char[] path, const char[] name, const char
 		EmitF(client, "[%s] %s = %s  (+%d, %s%s, in %s)", DomainTag(domain), path, value, offset, g_TypeNames[view_as<int>(type)], extra, declaredIn);
 	else
 		EmitF(client, "[%s] %s  (+%d, %d B, %s%s, in %s)", DomainTag(domain), path, offset, size, g_TypeNames[view_as<int>(type)], extra, declaredIn);
+}
+
+public void CB_Key(const char[] key, const char[] member, const char[] declaredIn, TEDType type, int offset, const char[] value, any client)
+{
+	EmitF(client, "[KEY] %s = %s  (%s, +%d, %s, in %s)", key, value, member, offset, g_TypeNames[view_as<int>(type)], declaredIn);
+}
+
+public void CB_Input(const char[] name, const char[] member, const char[] declaredIn, const char[] paramType, any client)
+{
+	EmitF(client, "[INPUT] %s  (param %s, %s, in %s)", name, paramType, member, declaredIn);
+}
+
+public void CB_Output(const char[] name, const char[] member, const char[] declaredIn, const char[] valueType, int connections, const char[] value, any client)
+{
+	if (value[0] != '\0')
+		EmitF(client, "[OUTPUT] %s  (%d connection%s, last value %s %s, %s, in %s)", name, connections, connections == 1 ? "" : "s", valueType, value, member, declaredIn);
+	else
+		EmitF(client, "[OUTPUT] %s  (%d connection%s, %s, in %s)", name, connections, connections == 1 ? "" : "s", member, declaredIn);
+
+	if (connections > 0)
+		TED_DescribeConnections(g_ScratchEntity, name, CB_ConnLine, client);
+}
+
+void DumpIdentity(int client, int entity)
+{
+	char desc[192], netclass[64], datamap[64], model[PLATFORM_MAX_PATH];
+	DescribeEntity(entity, desc, sizeof(desc));
+	TED_GetEntityClasses(entity, netclass, sizeof(netclass), datamap, sizeof(datamap));
+
+	EmitF(client, "=== Entity %s ===", desc);
+	EmitF(client, "  index=%d  ref=%d  netclass=%s  datamap=%s", entity, EntIndexToEntRef(entity), netclass, datamap);
+
+	if (HasEntProp(entity, Prop_Data, "m_ModelName"))
+	{
+		GetEntPropString(entity, Prop_Data, "m_ModelName", model, sizeof(model));
+		if (model[0] != '\0')
+			EmitF(client, "  model=%s", model);
+	}
+}
+
+void DumpKeys(int client, int entity)
+{
+	EmitF(client, "--- keyvalues ---");
+	int n = TED_DescribeKeys(entity, CB_Key, client);
+	EmitF(client, "%d keyvalues", n);
+}
+
+void DumpInputs(int client, int entity)
+{
+	EmitF(client, "--- inputs ---");
+	int n = TED_DescribeInputs(entity, CB_Input, client);
+	EmitF(client, "%d inputs", n);
+}
+
+void DumpOutputs(int client, int entity)
+{
+	EmitF(client, "--- outputs and connections (target,input,parameter,delay,times to fire) ---");
+	g_ScratchEntity = entity;
+	int n = TED_DescribeOutputs(entity, CB_Output, client);
+	EmitF(client, "%d outputs", n);
+}
+
+void DumpProps(int client, int entity)
+{
+	EmitF(client, "--- properties ---");
+	int n = TED_Describe(entity, TEDDomain_All, CB_Desc, client);
+	EmitF(client, "%d properties", n);
+}
+
+void DumpEverything(int client, int entity)
+{
+	DumpIdentity(client, entity);
+	DumpProps(client, entity);
+	DumpKeys(client, entity);
+	DumpInputs(client, entity);
+	DumpOutputs(client, entity);
 }
 
 public void CB_ClassCount(const char[] netclass, const char[] sendTable, int numProps, any data)
@@ -995,12 +1557,13 @@ void DescribeTarget(const Target tg, char[] buffer, int maxlen, int client)
 void PrintStatus(int client)
 {
 	char text[128];
-	EmitF(client, "[TED] domains: NET %s, DATA %s | output: %s | %s | %d muted",
-		(g_Domains[client] & TEDDomain_Net) ? "on" : "off",
-		(g_Domains[client] & TEDDomain_Data) ? "on" : "off",
+	ChannelSummary(g_Channels[client], text, sizeof(text));
+	EmitF(client, "[TED] channels: %s | output: %s | %s | %d muted%s",
+		text,
 		g_SinkNames[g_Sink[client]],
 		g_Paused[client] ? "paused" : "live",
-		g_Mutes[client] != null ? g_Mutes[client].Length : 0);
+		g_Mutes[client] != null ? g_Mutes[client].Length : 0,
+		g_io.InputsAvailable() ? "" : " | IN unavailable (no AcceptInput offset)");
 
 	ArrayList list = Targets(client);
 	if (list.Length == 0)
@@ -1072,11 +1635,14 @@ void ShowHelp(int client)
 	ReplyToCommand(client, "[TED] sm_ted watchclass <netclass>    watch every entity of a network class");
 	ReplyToCommand(client, "[TED] sm_ted watchname <classname>    watch every entity with a classname");
 	ReplyToCommand(client, "[TED] sm_ted unwatch <n|all>          remove target n (see status)");
-	ReplyToCommand(client, "[TED] sm_ted show [net|data|both] [entity]   dump properties and values");
+	ReplyToCommand(client, "[TED] sm_ted show [net|data|conn|all] [entity]   dump properties and values");
+	ReplyToCommand(client, "[TED] sm_ted keys|inputs|outputs [entity]   dump keyvalues / inputs / outputs with connections");
+	ReplyToCommand(client, "[TED] sm_ted dump [entity]            everything about an entity");
+	ReplyToCommand(client, "[TED] sm_ted outdel <entity> <output> <n|all>   delete output connection(s)");
 	ReplyToCommand(client, "[TED] sm_ted class [netclass]         list live network classes / dump one class");
 	ReplyToCommand(client, "[TED] sm_ted names                    list live classnames");
-	ReplyToCommand(client, "[TED] sm_ted domains net|data|both    which domains to watch");
-	ReplyToCommand(client, "[TED] sm_ted mute|unmute <glob>       e.g. net:m_vecOrigin*  (domain prefix optional)");
+	ReplyToCommand(client, "[TED] sm_ted channels <net data conn out in | props io all>   what to watch (alias: domains)");
+	ReplyToCommand(client, "[TED] sm_ted mute|unmute <glob>       e.g. net:m_vecOrigin* in:SetHealth out:OnUser*  (prefix optional)");
 	ReplyToCommand(client, "[TED] sm_ted mutes | clearmutes | mutefile <name>");
 	ReplyToCommand(client, "[TED] sm_ted learn [seconds]          find noisy properties and offer to mute them");
 	ReplyToCommand(client, "[TED] sm_ted out console|chat|file    where change lines go");
@@ -1147,19 +1713,67 @@ public Action Cmd_Ted(int client, int args)
 	}
 	else if (StrEqual(sub, "show"))
 	{
-		int domains = g_Domains[client];
+		int domains = g_Channels[client] & CH_EXT;
 		if (StrEqual(arg, "net"))
 			domains = TEDDomain_Net;
 		else if (StrEqual(arg, "data"))
 			domains = TEDDomain_Data;
+		else if (StrEqual(arg, "conn"))
+			domains = TEDDomain_Conn;
 		else if (StrEqual(arg, "both"))
 			domains = TEDDomain_Both;
+		else if (StrEqual(arg, "all"))
+			domains = TEDDomain_All;
 
 		int entity;
 		if (!ResolveEntity(client, args, 2, entity))
 			return Plugin_Handled;
 		int n = TED_Describe(entity, domains, CB_Desc, client);
 		ReplyToCommand(client, "[TED] %d properties.", n);
+	}
+	else if (StrEqual(sub, "keys") || StrEqual(sub, "inputs") || StrEqual(sub, "outputs") || StrEqual(sub, "dump"))
+	{
+		int entity;
+		if (!ResolveEntity(client, args, 2, entity))
+			return Plugin_Handled;
+
+		if (StrEqual(sub, "keys"))
+			DumpKeys(client, entity);
+		else if (StrEqual(sub, "inputs"))
+			DumpInputs(client, entity);
+		else if (StrEqual(sub, "outputs"))
+			DumpOutputs(client, entity);
+		else
+			DumpEverything(client, entity);
+	}
+	else if (StrEqual(sub, "outdel"))
+	{
+		if (args < 4)
+		{
+			ReplyToCommand(client, "[TED] Usage: sm_ted outdel <entity> <output> <n|all>");
+			return Plugin_Handled;
+		}
+
+		char output[64], which[16];
+		GetCmdArg(3, output, sizeof(output));
+		GetCmdArg(4, which, sizeof(which));
+		int entity = StringToInt(arg);
+		if (!IsValidEntity(entity))
+		{
+			ReplyToCommand(client, "[TED] Entity %d is not valid.", entity);
+			return Plugin_Handled;
+		}
+
+		int result;
+		if (StrEqual(which, "all"))
+			result = TED_ClearConnections(entity, output);
+		else
+			result = TED_DeleteConnection(entity, output, StringToInt(which));
+
+		if (result < 0)
+			ReplyToCommand(client, "[TED] Entity %d has no output '%s'.", entity, output);
+		else
+			ReplyToCommand(client, "[TED] Deleted %d connection(s) of %s.", result, output);
 	}
 	else if (StrEqual(sub, "class"))
 	{
@@ -1176,21 +1790,27 @@ public Action Cmd_Ted(int client, int args)
 	{
 		ListClasses(client, true);
 	}
-	else if (StrEqual(sub, "domains"))
+	else if (StrEqual(sub, "channels") || StrEqual(sub, "domains"))
 	{
-		if (StrEqual(arg, "net"))
-			g_Domains[client] = TEDDomain_Net;
-		else if (StrEqual(arg, "data"))
-			g_Domains[client] = TEDDomain_Data;
-		else if (StrEqual(arg, "both"))
-			g_Domains[client] = TEDDomain_Both;
-		else
+		int mask = ParseChannels(args, 2);
+		if (mask == 0)
 		{
-			ReplyToCommand(client, "[TED] Usage: sm_ted domains net|data|both");
+			ReplyToCommand(client, "[TED] Usage: sm_ted channels <net data conn out in | props io all>");
 			return Plugin_Handled;
 		}
+
+		if ((mask & CH_IN) && !g_io.InputsAvailable())
+		{
+			ReplyToCommand(client, "[TED] Input monitoring is unavailable (no AcceptInput offset), IN left out.");
+			mask &= ~CH_IN;
+			if (mask == 0)
+				return Plugin_Handled;
+		}
+
+		g_Channels[client] = mask;
 		SyncClient(client);
-		ReplyToCommand(client, "[TED] Domains: %s.", arg);
+		ChannelSummary(mask, arg, sizeof(arg));
+		ReplyToCommand(client, "[TED] Channels: %s.", arg);
 	}
 	else if (StrEqual(sub, "mute"))
 	{
@@ -1331,8 +1951,11 @@ void ShowHub(int client)
 	Format(text, sizeof(text), "Targets (%d)", targets);
 	menu.AddItem("targets", text);
 	menu.AddItem("add", "Add target");
-	Format(text, sizeof(text), "Domains: NET [%s]  DATA [%s]", (g_Domains[client] & TEDDomain_Net) ? "x" : " ", (g_Domains[client] & TEDDomain_Data) ? "x" : " ");
-	menu.AddItem("domains", text);
+	char channels[48];
+	ChannelSummary(g_Channels[client], channels, sizeof(channels));
+	Format(text, sizeof(text), "Channels: %s", channels);
+	menu.AddItem("channels", text);
+	menu.AddItem("dump", "Dump entity...");
 	Format(text, sizeof(text), "Filters (%d muted)", g_Mutes[client] != null ? g_Mutes[client].Length : 0);
 	menu.AddItem("filters", text);
 	Format(text, sizeof(text), "Output: %s", g_SinkNames[g_Sink[client]]);
@@ -1360,15 +1983,13 @@ public int Menu_Hub(Menu menu, MenuAction action, int client, int item)
 			ShowAdd(client);
 		else if (StrEqual(info, "filters"))
 			ShowFilters(client);
+		else if (StrEqual(info, "channels"))
+			ShowChannels(client);
+		else if (StrEqual(info, "dump"))
+			ShowDump(client);
 		else
 		{
-			if (StrEqual(info, "domains"))
-			{
-				// both -> net -> data -> both
-				g_Domains[client] = g_Domains[client] == TEDDomain_Both ? TEDDomain_Net : (g_Domains[client] == TEDDomain_Net ? TEDDomain_Data : TEDDomain_Both);
-				SyncClient(client);
-			}
-			else if (StrEqual(info, "output"))
+			if (StrEqual(info, "output"))
 				g_Sink[client] = (g_Sink[client] + 1) % sizeof(g_SinkNames);
 			else if (StrEqual(info, "pause"))
 				SetPaused(client, !g_Paused[client]);
@@ -1377,6 +1998,118 @@ public int Menu_Hub(Menu menu, MenuAction action, int client, int item)
 			ShowHub(client);
 		}
 	}
+	else if (action == MenuAction_End)
+		delete menu;
+	return 0;
+}
+
+void ShowChannels(int client)
+{
+	Menu menu = new Menu(Menu_Channels);
+	menu.SetTitle("Channels\nSelect to toggle");
+
+	char info[8], text[64];
+	for (int i = 0; i < CHANNEL_COUNT; i++)
+	{
+		int bit = 1 << i;
+		IntToString(bit, info, sizeof(info));
+		Format(text, sizeof(text), "[%s] %s  %s", (g_Channels[client] & bit) ? "x" : " ", g_ChannelNames[i], g_ChannelHelp[i]);
+		menu.AddItem(info, text, (bit == CH_IN && !g_io.InputsAvailable()) ? ITEMDRAW_DISABLED : ITEMDRAW_DEFAULT);
+	}
+	menu.ExitBackButton = true;
+	menu.Display(client, MENU_TIME_FOREVER);
+}
+
+public int Menu_Channels(Menu menu, MenuAction action, int client, int item)
+{
+	if (action == MenuAction_Select)
+	{
+		char info[8];
+		menu.GetItem(item, info, sizeof(info));
+
+		int mask = g_Channels[client] ^ StringToInt(info);
+		if (mask == 0)
+		{
+			PrintToChat(client, "[TED] At least one channel has to stay on.");
+		}
+		else
+		{
+			g_Channels[client] = mask;
+			SyncClient(client);
+		}
+		ShowChannels(client);
+	}
+	else if (action == MenuAction_Cancel && item == MenuCancel_ExitBack)
+		ShowHub(client);
+	else if (action == MenuAction_End)
+		delete menu;
+	return 0;
+}
+
+// Dumps the entity under the crosshair at the moment the menu opens.
+void ShowDump(int client)
+{
+	int entity = GetClientAimTarget(client, false);
+	if (entity < 0)
+	{
+		PrintToChat(client, "[TED] You are not aiming at an entity.");
+		ShowHub(client);
+		return;
+	}
+
+	ShowDumpMenu(client, entity);
+}
+
+void ShowDumpMenu(int client, int entity)
+{
+	g_DumpRef[client] = EntIndexToEntRef(entity);
+
+	char desc[128];
+	DescribeEntity(entity, desc, sizeof(desc));
+
+	Menu menu = new Menu(Menu_Dump);
+	menu.SetTitle("Dump %s\nOutput: %s", desc, g_SinkNames[g_Sink[client]]);
+	menu.AddItem("all", "Everything");
+	menu.AddItem("props", "Properties (net, data, connections)");
+	menu.AddItem("keys", "Keyvalues");
+	menu.AddItem("inputs", "Inputs");
+	menu.AddItem("outputs", "Outputs and connections");
+	menu.ExitBackButton = true;
+	menu.Display(client, MENU_TIME_FOREVER);
+}
+
+public int Menu_Dump(Menu menu, MenuAction action, int client, int item)
+{
+	if (action == MenuAction_Select)
+	{
+		int entity = EntRefToEntIndex(g_DumpRef[client]);
+		if (entity == INVALID_ENT_REFERENCE)
+		{
+			PrintToChat(client, "[TED] That entity no longer exists.");
+			ShowHub(client);
+			return 0;
+		}
+
+		char info[8];
+		menu.GetItem(item, info, sizeof(info));
+
+		if (StrEqual(info, "all"))
+			DumpEverything(client, entity);
+		else if (StrEqual(info, "props"))
+			DumpProps(client, entity);
+		else if (StrEqual(info, "keys"))
+			DumpKeys(client, entity);
+		else if (StrEqual(info, "inputs"))
+			DumpInputs(client, entity);
+		else
+			DumpOutputs(client, entity);
+
+		if (g_Sink[client] != SINK_CHAT)
+			PrintToChat(client, "[TED] Dumped to %s.", g_SinkNames[g_Sink[client]]);
+		ShowDumpMenu(client, entity);
+	}
+	else if (action == MenuAction_Cancel && item == MenuCancel_ExitBack)
+		ShowHub(client);
 	else if (action == MenuAction_End)
 		delete menu;
 	return 0;
@@ -1587,7 +2320,7 @@ public int Menu_ClassAction(Menu menu, MenuAction action, int client, int item)
 				{
 					if (MatchesTarget(entity, tg))
 					{
-						TED_Describe(entity, g_Domains[client], CB_Desc, client);
+						TED_Describe(entity, g_Channels[client] & CH_EXT, CB_Desc, client);
 						break;
 					}
 				}

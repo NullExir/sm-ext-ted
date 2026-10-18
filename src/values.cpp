@@ -1,5 +1,6 @@
 #include "values.h"
 #include "extension.h"
+#include "io.h"
 
 #include <basehandle.h>
 #include <dt_send.h>
@@ -37,6 +38,9 @@ void ReadProp(const PropDesc &d, void *entity, int objectId, uint8_t *out)
 			strncpy((char *)out, str, d.size - 1);
 		return;
 	}
+	case ReadMode_Connections:
+		ReadConnections(src, out);
+		return;
 	default:
 		memcpy(out, src, d.size);
 		return;
@@ -111,6 +115,9 @@ void FormatValue(const PropDesc &d, const uint8_t *data, char *out, size_t len)
 			snprintf(out, len, "#%d", h.GetEntryIndex());
 		return;
 	}
+	case TEDType_Connections:
+		FormatConnections(data, out, len);
+		return;
 	case TEDType_Pointer:
 	{
 		uintptr_t v = 0;

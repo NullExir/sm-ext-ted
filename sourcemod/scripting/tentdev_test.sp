@@ -7,6 +7,7 @@
 //   sm_tedx_mute <glob>                      mute a property glob on all your watches
 //   sm_tedx_noise                            show props changing on >= 50% of ticks
 //   sm_tedx_classes                          list network classes
+//   sm_tedx_io [entity]                      keyvalues, inputs, outputs and connections
 //
 // From the server console there is no crosshair, so pass an entity index (0 = worldspawn).
 // Command output goes to whoever ran the command; change events go to whoever owns the watch.
@@ -35,6 +36,7 @@ public void OnPluginStart()
 	RegAdminCmd("sm_tedx_mute", Cmd_Mute, ADMFLAG_ROOT);
 	RegAdminCmd("sm_tedx_noise", Cmd_Noise, ADMFLAG_ROOT);
 	RegAdminCmd("sm_tedx_classes", Cmd_Classes, ADMFLAG_ROOT);
+	RegAdminCmd("sm_tedx_io", Cmd_IO, ADMFLAG_ROOT);
 }
 
 public void OnClientPutInServer(int client)
@@ -65,6 +67,13 @@ void Out(int target, const char[] fmt, any ...)
 		PrintToConsole(target, "%s", buffer);
 	else
 		PrintToServer("%s", buffer);
+}
+
+char[] DomainName(int domain)
+{
+	char name[8];
+	strcopy(name, sizeof(name), domain == TEDDomain_Net ? "NET" : (domain == TEDDomain_Data ? "DATA" : "CONN"));
+	return name;
 }
 
 // An explicit numeric argument wins, otherwise the caller's crosshair target.
@@ -109,7 +118,7 @@ public Action Cmd_Watch(int client, int args)
 	if (!ResolveEntity(client, args, entity))
 		return Plugin_Handled;
 
-	int domains = TEDDomain_Both;
+	int domains = TEDDomain_All;
 	char arg[16];
 	for (int i = 1; i <= args; i++)
 	{
@@ -118,6 +127,8 @@ public Action Cmd_Watch(int client, int args)
 			domains = TEDDomain_Net;
 		else if (StrEqual(arg, "data"))
 			domains = TEDDomain_Data;
+		else if (StrEqual(arg, "conn"))
+			domains = TEDDomain_Conn;
 	}
 
 	int id = TED_Watch(entity, domains, client);
@@ -152,14 +163,14 @@ public Action Cmd_Describe(int client, int args)
 	if (!ResolveEntity(client, args, entity))
 		return Plugin_Handled;
 
-	int n = TED_Describe(entity, TEDDomain_Both, OnDesc, client);
+	int n = TED_Describe(entity, TEDDomain_All, OnDesc, client);
 	ReplyToCommand(client, "%d properties printed to console", n);
 	return Plugin_Handled;
 }
 
 public void OnDesc(int domain, const char[] path, const char[] name, const char[] declaredIn, int offset, int size, TEDType type, int bits, int flags, const char[] value, any client)
 {
-	Out(client, "[%s] %s (+%d, %d bytes) = %s", domain == TEDDomain_Net ? "NET" : "DATA", path, offset, size, value);
+	Out(client, "[%s] %s (+%d, %d bytes) = %s", DomainName(domain), path, offset, size, value);
 }
 
 // Collects the ids of every watch owned by `client` into an ArrayList.
@@ -206,7 +217,7 @@ public Action Cmd_Noise(int client, int args)
 
 public void OnNoise(int domain, const char[] path, int changes, int ticksChanged, int ticksObserved, any client)
 {
-	Out(client, "[%s] %s changed on %d/%d ticks", domain == TEDDomain_Net ? "NET" : "DATA", path, ticksChanged, ticksObserved);
+	Out(client, "[%s] %s changed on %d/%d ticks", DomainName(domain), path, ticksChanged, ticksObserved);
 }
 
 public Action Cmd_Classes(int client, int args)
@@ -225,10 +236,38 @@ public void OnNetClass(const char[] netclass, const char[] sendTable, int numPro
 // context to reply to. The extension hands us the watch owner instead.
 public void TED_OnChange(int watch, int owner, int tick, const char[] phase, int entity, int domain, const char[] path, const char[] name, const char[] oldValue, const char[] newValue, int offset, int count)
 {
-	Out(owner, "[tick %d] [%s] #%d ent %d %s: %s -> %s  (%s)", tick, domain == TEDDomain_Net ? "NET" : "DATA", watch, entity, path, oldValue, newValue, phase);
+	Out(owner, "[tick %d] [%s] #%d ent %d %s: %s -> %s  (%s)", tick, DomainName(domain), watch, entity, path, oldValue, newValue, phase);
 }
 
 public void TED_OnWatchEnded(int watch, int owner, int entityRef, const char[] classname)
 {
 	Out(owner, "watch #%d ended (%s)", watch, classname);
+}
+
+public Action Cmd_IO(int client, int args)
+{
+	int entity;
+	if (!ResolveEntity(client, args, entity))
+		return Plugin_Handled;
+
+	int keys = TED_DescribeKeys(entity, OnKey, client);
+	int inputs = TED_DescribeInputs(entity, OnInput, client);
+	int outputs = TED_DescribeOutputs(entity, OnOutput, client);
+	ReplyToCommand(client, "%d keyvalues, %d inputs, %d outputs printed to console", keys, inputs, outputs);
+	return Plugin_Handled;
+}
+
+public void OnKey(const char[] key, const char[] member, const char[] declaredIn, TEDType type, int offset, const char[] value, any client)
+{
+	Out(client, "[KEY] %s = %s (%s, +%d, in %s)", key, value, member, offset, declaredIn);
+}
+
+public void OnInput(const char[] name, const char[] member, const char[] declaredIn, const char[] paramType, any client)
+{
+	Out(client, "[INPUT] %s (%s, %s, in %s)", name, paramType, member, declaredIn);
+}
+
+public void OnOutput(const char[] name, const char[] member, const char[] declaredIn, const char[] valueType, int connections, const char[] value, any client)
+{
+	Out(client, "[OUTPUT] %s (%d connections, %s, in %s)", name, connections, member, declaredIn);
 }

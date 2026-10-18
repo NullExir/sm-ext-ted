@@ -10,6 +10,7 @@ sourceFiles = [
   'values.cpp',
   'watch.cpp',
   'natives.cpp',
+  'io.cpp',
 ]
 
 project = builder.LibraryProject(projectName)
@@ -25,6 +26,11 @@ for sdk_name in Extension.sdks:
     if not cxx.target.arch in sdk['platforms'][cxx.target.platform]:
       continue
 
-    Extension.HL2ExtConfig(project, builder, cxx, projectName + '.ext.' + sdk['extension'], sdk)
+    binary = Extension.HL2ExtConfig(project, builder, cxx, projectName + '.ext.' + sdk['extension'], sdk)
+    binary.compiler.cxxincludes += [
+      os.path.join(sdk['path'], 'game', 'server'),
+    ]
+
+    # Extension.HL2ExtConfig(project, builder, cxx, projectName + '.ext.' + sdk['extension'], sdk)
 
 Extension.extensions += builder.Add(project)

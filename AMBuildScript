@@ -21,7 +21,7 @@ def ResolveEnvPath(env, folder):
 
 def Normalize(path):
   return os.path.abspath(os.path.normpath(path))
-  
+
 def SetArchFlags(compiler):
   if compiler.behavior == 'gcc':
     if compiler.target.arch == 'x86_64':
@@ -145,7 +145,7 @@ class ExtensionConfig(object):
     self.sm_root = Normalize(self.sm_root)
 
   def configure(self):
-    
+
     allowed_archs = ['x86','x86_64']
 
     if not set(self.target_archs).issubset(allowed_archs):
@@ -218,7 +218,7 @@ class ExtensionConfig(object):
       '-std=c++17',
     ]
 
-    
+
     have_gcc = cxx.family == 'gcc'
     have_clang = cxx.family == 'clang'
 
@@ -312,7 +312,7 @@ class ExtensionConfig(object):
 
   def configure_windows(self, cxx):
     cxx.defines += ['WIN32', '_WINDOWS']
-    
+
   def LibraryBuilder(self, compiler, name):
     binary = compiler.Library(name)
     self.AddVersioning(binary)

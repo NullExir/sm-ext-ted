@@ -1,5 +1,6 @@
 #include "descriptors.h"
 #include "extension.h"
+#include "io.h"
 
 #include <datamap.h>
 #include <dt_send.h>
@@ -18,6 +19,7 @@
 
 static std::map<std::string, std::unique_ptr<ClassDesc>> g_NetCache;
 static std::map<datamap_t *, std::unique_ptr<ClassDesc>> g_DataCache;
+static std::map<datamap_t *, std::unique_ptr<ClassDesc>> g_ConnCache;
 
 static const int kMaxArrayElements = 1024;
 
@@ -337,8 +339,64 @@ const ClassDesc *GetDataDescForEntity(CBaseEntity *entity)
 	return entity ? GetDataMapDesc(gamehelpers->GetDataMap(entity)) : nullptr;
 }
 
+// ---------------------------------------------------------------------------------------------
+// Conn domain
+// ---------------------------------------------------------------------------------------------
+
+const ClassDesc *GetConnDescForEntity(CBaseEntity *entity)
+{
+	datamap_t *map = entity ? gamehelpers->GetDataMap(entity) : nullptr;
+	if (!map)
+		return nullptr;
+
+	auto it = g_ConnCache.find(map);
+	if (it != g_ConnCache.end())
+		return it->second.get();
+
+	auto cd = std::make_unique<ClassDesc>();
+	cd->name = map->dataClassName ? map->dataClassName : "";
+	cd->domain = TEDDomain_Conn;
+
+	// Base classes first, like the data domain.
+	std::vector<datamap_t *> chain;
+	for (datamap_t *m = map; m; m = m->baseMap)
+		chain.push_back(m);
+
+	for (auto c = chain.rbegin(); c != chain.rend(); ++c)
+	{
+		datamap_t *m = *c;
+		for (int i = 0; i < m->dataNumFields; i++)
+		{
+			const typedescription_t *td = &m->dataDesc[i];
+
+			if (td->fieldType != FIELD_CUSTOM || !(td->flags & FTYPEDESC_OUTPUT))
+				continue;
+			if (!td->externalName || td->externalName[0] == '\0')
+				continue;
+
+			PropDesc pd;
+			pd.domain = TEDDomain_Conn;
+			pd.type = TEDType_Connections;
+			pd.readMode = ReadMode_Connections;
+			pd.name = td->externalName;
+			pd.path = td->externalName;
+			pd.declaredIn = m->dataClassName ? m->dataClassName : "";
+			pd.keyName = td->fieldName ? td->fieldName : "";
+			pd.offset = TD_OFFS(td);
+			pd.size = kConnStateSize;
+			pd.flags = td->flags;
+			cd->props.push_back(std::move(pd));
+		}
+	}
+
+	const ClassDesc *result = cd.get();
+	g_ConnCache[map] = std::move(cd);
+	return result;
+}
+
 void ClearDescriptorCaches()
 {
 	g_NetCache.clear();
 	g_DataCache.clear();
+	g_ConnCache.clear();
 }

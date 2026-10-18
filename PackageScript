@@ -10,7 +10,8 @@ folder_list = [
   'addons/sourcemod/extensions',
   'addons/sourcemod/scripting',
   'addons/sourcemod/scripting/include',
-  'addons/sourcemod/configs',
+  'addons/sourcemod/configs/tentdev',
+  'addons/sourcemod/gamedata',
 ]
 
 if 'x86_64' in Extension.target_archs:
@@ -33,18 +34,23 @@ def CopyFiles(src, dest, files):
     source_path = os.path.join(builder.sourcePath, src, source_file)
     builder.AddCopy(source_path, dest_entry)
 
-# Include files 
+# Include files
 CopyFiles('sourcemod/scripting/include', 'addons/sourcemod/scripting/include',
   [ 'tentdev.inc' ]
 )
 
-# Scripting 
+# Scripting
 CopyFiles('sourcemod/scripting', 'addons/sourcemod/scripting',
   [ 'tentdev.sp', 'tentdev_test.sp' ]
 )
 
+# Gamedata
+CopyFiles('sourcemod/gamedata', 'addons/sourcemod/gamedata',
+  [ 'tentdev.games.txt' ]
+)
+
 # Config Files
-CopyFiles('sourcemod/configs/tentdev', 'addons/sourcemod/configs',
+CopyFiles('sourcemod/configs/tentdev', 'addons/sourcemod/configs/tentdev',
   [ 'common.cfg' ]
 )
 

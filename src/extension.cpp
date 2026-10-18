@@ -1,6 +1,7 @@
 #include "extension.h"
 #include "descriptors.h"
 #include "watch.h"
+#include "io.h"
 
 TEntDev g_TEntDev;
 SMEXT_LINK(&g_TEntDev);
@@ -26,6 +27,8 @@ bool TEntDev::SDK_OnMetamodLoad(ISmmAPI *ismm, char *error, size_t maxlen, bool 
 bool TEntDev::SDK_OnLoad(char *error, size_t maxlength, bool late)
 {
 	sharesys->AddNatives(myself, g_TEDNativeList);
+	sharesys->AddNatives(myself, g_TEDIONativeList);
+	IO_Init();
 	sharesys->RegisterLibrary(myself, "tentdev");
 
 	// void TED_OnChange(int watch, int owner, int tick, const char[] phase, int entity, int domain,
@@ -62,6 +65,7 @@ void TEntDev::SDK_OnUnload()
 
 	Watch_Shutdown();
 	ClearDescriptorCaches();
+	IO_Shutdown();
 	forwards->ReleaseForward(g_pOnChange);
 	forwards->ReleaseForward(g_pOnEnded);
 }

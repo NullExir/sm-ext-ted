@@ -16,6 +16,17 @@
  * The same name (m_iHealth) can exist in both domains with different offsets and meaning, so
  * every result carries its domain.
  *
+ * A fourth thing, entity I/O, is merged in from sm-ext-outputinfo:
+ *
+ *   Output connection  One CEventAction of an entity output (OnTrigger -> door,Open,,0,-1).
+ *                      Watched like a property in domain TEDDomain_Conn (the "value" of an output is
+ *                      its connection list summary, so AddOutput / DeleteOutput / OnlyOnce show up
+ *                      as changes). Listing and deleting connections: TED_DescribeConnections.
+ *   Keyvalues, inputs, outputs of an entity: TED_DescribeKeys / TED_DescribeInputs / TED_DescribeOutputs.
+ *
+ * Firing of outputs and acceptance of inputs are events, not state: hook them from the plugin
+ * (HookSingleEntityOutput, DHooks on AcceptInput). The UI plugin does this.
+ *
  * Change detection is not timer based. Watched entities are compared bit-exactly against a
  * shadow copy at fixed sample points inside each server tick; every change is tagged with the
  * sample point that detected it (see TED_OnChange) and delivered once per tick.
@@ -24,7 +35,9 @@
 // Bit values, usable as a mask for `domains` parameters.
 #define TEDDomain_Net   (1)
 #define TEDDomain_Data  (2)
-#define TEDDomain_Both  (3)
+#define TEDDomain_Conn  (4)
+#define TEDDomain_Both  (3)    // net + data, kept for old plugins
+#define TEDDomain_All   (7)
 
 enum TEDType
 {
@@ -39,6 +52,21 @@ enum TEDType
 	TEDType_EHandle,
 	TEDType_Pointer,
 	TEDType_Raw,
+	TEDType_Connections,
+};
+
+// Engine independent category of a field type or variant_t type.
+enum TEDValueKind
+{
+	TEDValue_None = 0,   // FIELD_VOID
+	TEDValue_Int,
+	TEDValue_Float,
+	TEDValue_String,
+	TEDValue_Vector,
+	TEDValue_Entity,
+	TEDValue_Color,
+	TEDValue_Bool,
+	TEDValue_Other,      // not representable as simple text
 };
 
 // Built-in sample points, for TED_SetPhaseMask. Phase names reported by TED_OnChange:
@@ -78,6 +106,43 @@ typedef TEDNetClassCallback = function void (const char[] netclass, const char[]
  */
 typedef TEDDescCallback = function void (int domain, const char[] path, const char[] name, const char[] declaredIn, int offset, int size, TEDType type, int bits, int flags, const char[] value, any data);
 
+/**
+ * One keyvalue of an entity (a datamap field the mapper can set).
+ * @param key         Mapper facing name, what DispatchKeyValue takes.
+ * @param member      Datamap path of the field (C++ member name).
+ * @param declaredIn  Datamap class that declares it.
+ * @param type        Value type.
+ * @param offset      Absolute byte offset from the entity base.
+ * @param value       Current value.
+ */
+typedef TEDKeyCallback = function void (const char[] key, const char[] member, const char[] declaredIn, TEDType type, int offset, const char[] value, any data);
+
+/**
+ * One input the entity accepts.
+ * @param name       Name AcceptEntityInput takes.
+ * @param member     C++ input function name.
+ * @param declaredIn Datamap class that declares it.
+ * @param paramType  Engine field type name of its parameter, "FIELD_VOID" when it takes none.
+ */
+typedef TEDInputCallback = function void (const char[] name, const char[] member, const char[] declaredIn, const char[] paramType, any data);
+
+/**
+ * One output of the entity.
+ * @param name         Mapper facing name (OnTrigger), what HookSingleEntityOutput takes.
+ * @param member       C++ member name (m_OnTrigger).
+ * @param declaredIn   Datamap class that declares it.
+ * @param valueType    Engine field type name of the last value it fired with ("FIELD_VOID" if none).
+ * @param connections  Number of connections.
+ * @param value        Last value it fired with, empty if none.
+ */
+typedef TEDOutputCallback = function void (const char[] name, const char[] member, const char[] declaredIn, const char[] valueType, int connections, const char[] value, any data);
+
+/**
+ * One connection of an output, as written in the map: target,input,parameter,delay,timesToFire.
+ * @param id  Unique id of the connection. The `outputID` of the input it triggers carries the same id.
+ */
+typedef TEDConnectionCallback = function void (int index, const char[] target, const char[] input, const char[] parameter, float delay, int timesToFire, int id, any data);
+
 typedef TEDWatchCallback = function void (int watch, int owner, int entity, int domains, bool alive, bool paused, const char[] classname, const char[] netclass, const char[] datamap, int numProps, any data);
 
 typedef TEDNoiseCallback = function void (int domain, const char[] path, int changes, int ticksChanged, int ticksObserved, any data);
@@ -112,8 +177,47 @@ native bool TED_GetEntityClasses(int entity, char[] netclass, int netclassLen, c
 native bool TED_SetValue(int entity, int domain, const char[] path, const char[] value, char[] error, int errorLen);
 
 /**
+ * Calls cb for every keyvalue of an entity with its current value, in declaration order (base
+ * class first). Returns how many.
+ */
+native int TED_DescribeKeys(int entity, TEDKeyCallback cb, any data = 0);
+
+/**
+ * Calls cb for every input an entity accepts, most derived class first. Returns how many.
+ */
+native int TED_DescribeInputs(int entity, TEDInputCallback cb, any data = 0);
+
+/**
+ * Calls cb for every output of an entity, most derived class first. Returns how many.
+ */
+native int TED_DescribeOutputs(int entity, TEDOutputCallback cb, any data = 0);
+
+/**
+ * Calls cb for every connection of one output. `output` is the mapper facing name (OnTrigger,
+ * case-insensitive) or the member name. Returns the number of connections, or -1 if the entity
+ * has no such output. The connections are copied first, so the callback may delete them.
+ */
+native int TED_DescribeConnections(int entity, const char[] output, TEDConnectionCallback cb, any data = 0);
+
+/**
+ * Deletes one connection (1 = deleted, 0 = no such index, -1 = no such output) or all of them
+ * (returns how many, -1 = no such output). Needs CEventAction::operator delete in
+ * tentdev.games.txt (Linux only on L4D2), otherwise they throw an error.
+ */
+native int TED_DeleteConnection(int entity, const char[] output, int index);
+native int TED_ClearConnections(int entity, const char[] output);
+
+/**
+ * Engine field type name ("FIELD_INTEGER") and category of a field type. Field type numbers differ
+ * between engines, which is why plugins cannot decode a variant_t type themselves.
+ */
+native int TED_GetFieldTypeName(int fieldType, char[] name, int maxlen);
+native TEDValueKind TED_GetFieldTypeKind(int fieldType);
+
+/**
  * Starts watching an entity in the given domains. `owner` is an opaque grouping key (typically
- * a client index). Returns a watch id (> 0), or 0 on failure.
+ * a client index). Returns a watch id (> 0), or 0 on failure. domains = 0 is valid and creates a
+ * watch without properties: it still tracks the entity (TED_OnWatchEnded) for per-entity hooks.
  */
 native int TED_Watch(int entity, int domains, int owner = 0);
 
