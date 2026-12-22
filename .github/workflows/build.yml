@@ -1,0 +1,118 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Check that the tag matches the extension version
+        if: startsWith(github.ref, 'refs/tags/')
+        run: grep -qE "SMEXT_CONF_VERSION[[:space:]]+\"${GITHUB_REF_NAME#v}\"" src/smsdk_config.h
+
+      - uses: actions/checkout@v7
+        with: { repository: alliedmodders/sourcemod, ref: master, path: deps/sourcemod, submodules: recursive }
+      - uses: actions/checkout@v7
+        with: { repository: alliedmodders/metamod-source, ref: 1.12-dev, path: deps/mmsource, submodules: recursive }
+      - uses: actions/checkout@v7
+        with: { repository: alliedmodders/hl2sdk, ref: l4d2, path: deps/hl2sdk-l4d2 }
+      - uses: actions/checkout@v7
+        with: { repository: alliedmodders/hl2sdk-manifests, path: deps/hl2sdk-manifests }
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+
+      - name: Install toolchain
+        run: |
+          sudo dpkg --add-architecture i386
+          sudo apt-get update
+          sudo apt-get install -y g++-multilib
+          curl -fsSL https://apt.llvm.org/llvm.sh -o llvm.sh
+          sudo bash llvm.sh 22
+          pip install git+https://github.com/alliedmodders/ambuild
+
+      - name: Build extension
+        env:
+          CC: clang-22
+          CXX: clang++-22
+        run: |
+          mkdir build && cd build
+          python3 ../configure.py \
+            --sm-path="$GITHUB_WORKSPACE/deps/sourcemod" \
+            --mms-path="$GITHUB_WORKSPACE/deps/mmsource" \
+            --hl2sdk-root="$GITHUB_WORKSPACE/deps" \
+            --hl2sdk-manifest-path="$GITHUB_WORKSPACE/deps/hl2sdk-manifests" \
+            --targets=x86 --sdks=l4d2 --enable-optimize
+          ambuild -j "$(nproc)"
+
+      - name: Compile plugins
+        run: |
+          base=https://sm.alliedmods.net/smdrop/1.12
+          file=$(curl -fsSL "$base/sourcemod-latest-linux")
+          mkdir -p deps/sm-package
+          curl -fsSL "$base/$file" | tar -xz -C deps/sm-package
+          scripting=deps/sm-package/addons/sourcemod/scripting
+          out=build/package/addons/sourcemod/plugins
+          mkdir -p "$out"
+          for sp in sourcemod/scripting/*.sp; do
+            "$scripting/spcomp" "$sp" \
+              -i"$scripting/include" \
+              -isourcemod/scripting/include \
+              -o"$out/$(basename "$sp" .sp).smx"
+          done
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: tentdev-l4d2-linux
+          path: build/package/
+          overwrite: true
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: tentdev-l4d2-linux
+          path: package
+
+      - name: Generate release notes
+        uses: orhun/git-cliff-action@v4
+        with:
+          config: cliff.toml
+          args: --latest --strip header
+        env:
+          OUTPUT: NOTES.md
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          zip="tentdev-l4d2-linux-$GITHUB_REF_NAME.zip"
+          (cd package && zip -r "../$zip" addons)
+          gh release create "$GITHUB_REF_NAME" "$zip" --title "$GITHUB_REF_NAME" --notes-file NOTES.md
