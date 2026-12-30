@@ -1,4 +1,4 @@
-# TED extension (2.1)
+# TED extension
 
 Fork of `tEntDev` with user experience and QOL improvements, this fork has those new features:
 
@@ -32,7 +32,7 @@ Fork of `tEntDev` with user experience and QOL improvements, this fork has those
 - An optional EMS HUD summary is off by default. It is server-wide, not per admin, because the HUD props are shared. It uses the 4 slots × 127 characters you described.
 - Ability to stop/resume prop watch.
 
-**Entity I/O (2.1, merged from `sm-ext-outputinfo` and `entity_monitor.sp`)**
+**Entity I/O**
 
 - One more watch domain, `conn`: every output of an entity is tracked like a property whose value is its
   connection list (count + hash of id stamp, times to fire and delay). `AddOutput`, `DeleteOutput` and
@@ -54,19 +54,6 @@ Fork of `tEntDev` with user experience and QOL improvements, this fork has those
   fired value as text), and the per-field getters (`GetOutputTarget` ...), replaced by the callbacks.
   `outputinfo.ext` and `entity_monitor.sp` are no longer needed.
 
-> ![WARNING]
-> LLM (AI) was used to review and write some of the extension's code procceede with caution.
-
-Tested only with **current SourceMod master (1.13) + Metamod:Source 1.12** + l4d2 SDK.
-Other SDKs are untested.
-
-Plugin dependencies: SourceMod 1.13 `dhooks` extension (only for the `IN` channel; without an `AcceptInput`
-offset in `sdktools.games` the channel is switched off and everything else keeps working).
-
-Build: `mkdir build && cd build && python3 ../extension/src/configure.py --sdks l4d2 --sm-path ... --mms-path ... --hl2sdk-root ... --hl2sdk-manifest-path ... && ambuild`
-Output: `tentdev.ext.2.l4d2.so` -> `addons/sourcemod/extensions/tentdev.ext.2.l4d2.so` (plus an `.autoload` file if wanted).
-Copy `sourcemod/gamedata/tentdev.games.txt` to `addons/sourcemod/gamedata/` (the package script does it).
-
 ## What it does
 
 * `descriptors.cpp` flattens **network classes -> netprops** (SendTable tree, absolute offsets,
@@ -81,7 +68,7 @@ Copy `sourcemod/gamedata/tentdev.games.txt` to `addons/sourcemod/gamedata/` (the
   `conn` domain samples.
 * Muting only suppresses delivery; per-property change counters and `TED_Noise` keep running.
 
-## Known limits (unverified or deliberate)
+## Known limits
 
 * A datamap/netprop changing and reverting *between* two sample points is invisible. Add more
   `TED_Sample` points to narrow windows; exact per-write capture (dirty offsets / hardware
@@ -98,3 +85,38 @@ Copy `sourcemod/gamedata/tentdev.games.txt` to `addons/sourcemod/gamedata/` (the
   client). They are not part of `learn` / noise statistics.
 * The last value of an input is read from the `variant_t` by offset (12 byte union, handle at 12, type at
   16): verify entity valued inputs in game.
+
+> [!WARNING]
+> LLM (AI) was used to review and write some of the extension's code procceede with caution.
+
+## Build
+
+Clone the following:
+- Metamod 1.12
+- Sourcemod 1.13+
+- HL2SDK L4D2 branch
+
+```sh
+mkdir build && cd build && python3 ../extension/src/configure.py \
+    --enable-optimize --targets=x86 --sdks l4d2 \
+    --sm-path ... \
+    --mms-path ... \
+    --hl2sdk-root ... \
+    --hl2sdk-manifest-path ...
+ambuild -j $(nproc)
+```
+
+Copy `build/package/addons` to server' `addons/`
+
+### Plugin dependencies
+
+- SourceMod 1.13
+- dhooks
+
+Tested only with **current SourceMod master (1.13) + Metamod:Source 1.12** + l4d2 SDK, Other SDKs are untested.
+
+## Credits
+
+- [davenonymous](https://github.com/davenonymous) original author.
+- [SRCDSLab](https://github.com/srcdslab) devs for `sm-ext-outputinfo` and `entity_monitor.sp` extensions.
+- **Valve** for source SDK and engine.
